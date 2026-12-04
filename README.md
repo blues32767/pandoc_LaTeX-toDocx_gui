@@ -115,4 +115,4 @@ python "pandoc_LaTeX_toDocx_gui圖形介面_20261204(含文獻引用).py"
 ## 📄 授權與致謝
 
 * 本工具以 [Pandoc](https://pandoc.org/) 為轉檔引擎，感謝 John MacFarlane 與 Pandoc 社群的開源貢獻。
-* 授權條款：（請作者自行補充，例如 MIT License）
+* 授權條款：MIT License
