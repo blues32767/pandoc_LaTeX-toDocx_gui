@@ -1,8 +1,8 @@
 # LaTeX 轉 Word 批次轉換工具 (GUI) · 2026 版
 
-[![下載 Windows 執行檔](https://img.shields.io/badge/下載_Windows_執行檔-v2_(20261204)-4F46E5?style=for-the-badge&logo=windows)](https://drive.google.com/file/d/1674f5D3Mc5Qy0D440at6NfN1xOUZRJGP/view?usp=drivesdk)
+[![下載 Windows 執行檔](https://img.shields.io/badge/下載_Windows_執行檔-v2_(20261204)-4F46E5?style=for-the-badge&logo=windows)](https://github.com/blues32767/pandoc_LaTeX-toDocx_gui/releases/download/v1/pandoc_LaTeX_toDocx_gui._20261204.exe)
 
-> **👉 [點此直接下載 Windows 執行檔 `pandoc_LaTeX_toDocx_gui圖形介面_20261204(含文獻引用).exe`](https://drive.google.com/file/d/1674f5D3Mc5Qy0D440at6NfN1xOUZRJGP/view?usp=drivesdk)**
+> **👉 [點此直接下載 Windows 執行檔 `pandoc_LaTeX_toDocx_gui圖形介面_20261204(含文獻引用).exe`](https://github.com/blues32767/pandoc_LaTeX-toDocx_gui/releases/download/v1/pandoc_LaTeX_toDocx_gui._20261204.exe)**
 
 一個專為 **Pandoc** 打造的輕量級 Windows 圖形介面（GUI）批次轉換工具。免背誦終端機指令，透過直覺的視窗操作與滑鼠拖曳，即可一鍵將 LaTeX（`.tex`）文件轉換為 Word（`.docx`）檔案，並**保留文內引用與參考文獻清單**。
 
