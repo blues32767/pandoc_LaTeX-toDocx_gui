@@ -12,7 +12,7 @@
 
 > 新版介面採 2026 簡潔風格：淺灰畫布、白色步驟卡片、單一強調色與即時狀態列。
 
-（截圖待補：請上傳 2026 新版介面截圖至 `docs/` 資料夾後，於此處插入）
+![LaTeX 轉 Word 2026 版介面預覽](https://github.com/blues32767/pandoc_LaTeX-toDocx_gui/blob/main/%E8%9E%A2%E5%B9%95%E6%93%B7%E5%8F%96%E7%95%AB%E9%9D%A2%202026-12-04%20140529.png?raw=true)
 
 ---
 
