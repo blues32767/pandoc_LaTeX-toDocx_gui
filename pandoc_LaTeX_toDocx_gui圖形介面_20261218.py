@@ -8,6 +8,7 @@ LaTeX → Word 批次轉換工具（2026 介面版）
 """
 
 import copy
+import json
 import os
 import queue
 import re
@@ -41,6 +42,55 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 DEFAULT_CSL = os.path.join(APP_DIR, "csl", "apa-7th.csl")
 BILINGUAL_LUA = os.path.join(APP_DIR, "csl", "bilingual_apa.lua")
+SETTINGS_FILE = os.path.join(APP_DIR, "pandoc_gui_settings.json")
+
+
+def _get_settings_path():
+    """優先讀寫程式同資料夾設定檔；若無寫入權限則退回使用者 AppData。"""
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        if os.access(APP_DIR, os.W_OK):
+            return SETTINGS_FILE
+    except OSError:
+        pass
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    fallback_dir = os.path.join(base, "pandoc_tex2docx_gui")
+    os.makedirs(fallback_dir, exist_ok=True)
+    return os.path.join(fallback_dir, "pandoc_gui_settings.json")
+
+
+def _deep_merge(base, override):
+    out = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return out
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_saved_settings():
+    path = _get_settings_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_user_settings(data):
+    path = _get_settings_path()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return path
+    except OSError:
+        return None
 
 # ---------- 2026 設計系統：Calm Neutral + 單一強調色 ----------
 C = {
@@ -138,15 +188,22 @@ def has_citations(tex_path):
     return bool(CITE_RE.search(read_tex(tex_path)))
 
 
-def build_pandoc_command(tex_path, docx_path, bib_files=(), csl_path="", template_path="", ref_title="", bilingual_apa=True):
+def build_pandoc_command(
+    tex_path, docx_path, bib_files=(), csl_path="", template_path="",
+    ref_title="", bilingual_apa=True, extra_resource_dirs=(),
+):
     """組合 pandoc 指令。有 .bib 時啟用 --citeproc，並預設套用 APA 7th 與中英文混排過濾器。"""
     tex_dir = os.path.dirname(tex_path)
+    res_dirs = []
+    for d in (tex_dir, *extra_resource_dirs, "."):
+        if d and d not in res_dirs:
+            res_dirs.append(d)
     pandoc_bin = find_pandoc() or "pandoc"
     cmd = [
         pandoc_bin, tex_path,
         "-f", "latex", "-t", "docx",
         "-o", docx_path,
-        f"--resource-path={tex_dir}{os.pathsep}.",
+        f"--resource-path={os.pathsep.join(res_dirs)}",
     ]
     if bib_files:
         cmd.append("--citeproc")
@@ -161,6 +218,58 @@ def build_pandoc_command(tex_path, docx_path, bib_files=(), csl_path="", templat
     if template_path:
         cmd.append(f"--reference-doc={template_path}")
     return cmd
+
+
+BEGIN_DOC_RE = re.compile(r"\\begin\{document\}")
+END_DOC_RE = re.compile(r"\\end\{document\}")
+
+
+def merge_tex_files(tex_paths, output_tex_path):
+    """依清單順序合併多個 .tex 為單一 .tex 檔，同時相容純章節片段與完整 LaTeX 文件。"""
+    raw_list = []
+    for p in tex_paths:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            raw_list.append((p, f.read()))
+
+    has_full_doc = any(BEGIN_DOC_RE.search(txt) for _, txt in raw_list)
+    preamble = ""
+    bib_cmds = []
+    body_parts = []
+
+    for idx, (p, txt) in enumerate(raw_list, 1):
+        fname = os.path.basename(p)
+        m_begin = BEGIN_DOC_RE.search(txt)
+        m_end = END_DOC_RE.search(txt)
+        if has_full_doc:
+            if m_begin and not preamble:
+                preamble = txt[:m_begin.end()].rstrip()
+            if m_begin:
+                body = txt[m_begin.end():m_end.start() if m_end else len(txt)]
+            else:
+                body = txt[:m_end.start()] if m_end else txt
+            # 抽離單章尾端的 \bibliography{} 避免在合併文中重複出現
+            for bm in BIB_CMD_RE.finditer(body):
+                cmd_str = bm.group(0).strip()
+                if cmd_str not in bib_cmds:
+                    bib_cmds.append(cmd_str)
+            body = BIB_CMD_RE.sub("", body).strip()
+        else:
+            body = txt.strip()
+        body_parts.append(f"% ===== 合併來源 {idx}：{fname} =====\n{body}")
+
+    if has_full_doc:
+        sections = [preamble] + body_parts
+        if bib_cmds:
+            sections.append("\n".join(bib_cmds))
+        sections.append("\\end{document}")
+        merged = "\n\n".join(sections) + "\n"
+    else:
+        merged = "\n\n".join(body_parts) + "\n"
+
+    os.makedirs(os.path.dirname(output_tex_path) or ".", exist_ok=True)
+    with open(output_tex_path, "w", encoding="utf-8") as f:
+        f.write(merged)
+    return output_tex_path
 
 
 def docx_has_bibliography(docx_path, title):
@@ -196,6 +305,9 @@ def pandoc_major_minor(version_line):
 # ---------- 版面與各階層格式預設值（取自 1-3張-20261130.docx 原檔 XML） ----------
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W_TAG = f"{{{W_NS}}}"
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+M_TAG = f"{{{M_NS}}}"
+TALL_MATH_TAGS = (f"{M_TAG}f", f"{M_TAG}nary", f"{M_TAG}m", f"{M_TAG}rad", f"{M_TAG}limUpp", f"{M_TAG}limLow")
 XMLNS_RE = re.compile(rb'xmlns:([A-Za-z0-9_.-]+)="([^"]+)"')
 NUMBERED_PARA_RE = re.compile(r"^\s*[一二三四五六七八九十百千]+、")
 
@@ -220,9 +332,33 @@ HIERARCHY_LABELS = [
     ("bib", "參考文獻 (Bibliography)"),
 ]
 
+CAPTION_NUM_FORMATS = (
+    "章.序號（表 1.1 / 圖 1.1）",
+    "章-序號（表 1-1 / 圖 1-1）",
+    "全文流水號（表 1 / 圖 1）",
+)
+ZH_DIGIT_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+CHAPTER_NUM_RE = re.compile(r"第\s*([0-9]+|[一二三四五六七八九十]+)\s*章")
+EXISTING_TBL_LBL_RE = re.compile(r"^\s*表\s*[0-9]+(?:[.\-][0-9]+)?")
+EXISTING_FIG_LBL_RE = re.compile(r"^\s*圖\s*[0-9]+(?:[.\-][0-9]+)?")
+
 # 預設數值直接對應 1-3張-20261130.docx 原始 XML 規格
 DEFAULT_LAYOUT_SETTINGS = {
     "enabled": True,
+    "math_single_space": True,
+    "table_figure": {
+        "no_table_indent": True,
+        "auto_caption_num": True,
+        "num_format": "章.序號（表 1.1 / 圖 1.1）",
+        "tbl_label_bold": True,
+        "tbl_label_italic": False,
+        "tbl_title_bold": False,
+        "tbl_title_italic": True,
+        "fig_label_bold": True,
+        "fig_label_italic": False,
+        "fig_title_bold": False,
+        "fig_title_italic": True,
+    },
     "page": {
         "paper_size": "Letter (21.59×27.94 cm)",
         "orientation": "直向",
@@ -308,7 +444,8 @@ def _find_or_create(parent, tag_name):
 
 
 def _set_rpr_font(rpr, zh_font, en_font, size_pt, bold, color_hex="000000",
-                  keep_existing_bold=False, skip_font_family=False, skip_color=False):
+                  keep_existing_bold=False, skip_font_family=False, skip_color=False,
+                  italic=None):
     if not skip_font_family:
         rfonts = _find_or_create(rpr, "rFonts")
         for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
@@ -328,6 +465,17 @@ def _set_rpr_font(rpr, zh_font, en_font, size_pt, bold, color_hex="000000",
             if bold:
                 if existing is None:
                     ET.SubElement(rpr, f"{W_TAG}{btag}")
+                else:
+                    existing.attrib.pop(f"{W_TAG}val", None)
+            elif existing is not None:
+                rpr.remove(existing)
+
+    if italic is not None:
+        for itag in ("i", "iCs"):
+            existing = rpr.find(f"{W_TAG}{itag}")
+            if italic:
+                if existing is None:
+                    ET.SubElement(rpr, f"{W_TAG}{itag}")
                 else:
                     existing.attrib.pop(f"{W_TAG}val", None)
             elif existing is not None:
@@ -395,15 +543,28 @@ def _update_styles_xml(styles_bytes, cfg):
         "Normal": ("body", None, False),
         "BodyText": ("body", None, False),
         "FirstParagraph": ("body", None, False),
-        "Compact": ("body", None, False),
         "Heading1": ("h1", 0, True),
         "Heading2": ("h2", 1, True),
         "Heading3": ("h3", 2, True),
         "Bibliography": ("bib", None, False),
     }
+    no_tbl_ind = cfg.get("table_figure", {}).get("no_table_indent", True)
+    compact_spec = copy.deepcopy(levels["body"])
+    if no_tbl_ind:
+        compact_spec.update({
+            "left_pt": 0.0, "first_line_pt": 0.0,
+            "before_pt": 0.0, "after_pt": 0.0,
+            "line_rule": "倍數行高", "line_val": 1.0,
+        })
 
     for st in root.findall(f"{W_TAG}style"):
         sid = st.get(f"{W_TAG}styleId")
+        if sid == "Compact":
+            ppr = _find_or_create(st, "pPr")
+            _set_ppr_layout(ppr, compact_spec)
+            rpr = _find_or_create(st, "rPr")
+            _set_rpr_font(rpr, zh_font, en_font, compact_spec["size_pt"], False, color_hex)
+            continue
         if sid not in style_map:
             continue
         lvl_key, outline_lvl, keep_next = style_map[sid]
@@ -449,17 +610,148 @@ def _update_document_xml(doc_bytes, cfg):
         pg_mar.set(f"{W_TAG}footer", _cm_to_twips(page["footer_cm"]))
         pg_mar.set(f"{W_TAG}gutter", "0")
 
-    # 2. 逐段套用段落與字體格式（含條列段落偵測與中英字型統一）
+    # 2. 逐段套用段落與字體格式（含條列段落偵測、表格去縮排與 APA 圖表標題編號）
+    tf_cfg = cfg.get("table_figure", DEFAULT_LAYOUT_SETTINGS["table_figure"])
+    no_tbl_ind = tf_cfg.get("no_table_indent", True)
+    auto_cap_num = tf_cfg.get("auto_caption_num", True)
+    cap_fmt = tf_cfg.get("num_format", CAPTION_NUM_FORMATS[0])
+    cap_size = levels["body"]["size_pt"]
+
+    def _parse_chap_num(heading_txt, current):
+        m = CHAPTER_NUM_RE.search(heading_txt)
+        if m:
+            tok = m.group(1)
+            if tok.isdigit():
+                return int(tok)
+            if tok in ZH_DIGIT_MAP:
+                return ZH_DIGIT_MAP[tok]
+        return current + 1
+
+    def _format_cap_label(prefix, chap_n, in_chap_n, total_n):
+        if "章-序號" in cap_fmt:
+            return f"{prefix} {max(1, chap_n)}-{in_chap_n}"
+        if "全文流水號" in cap_fmt:
+            return f"{prefix} {total_n}"
+        return f"{prefix} {max(1, chap_n)}.{in_chap_n}"
+
+    def _make_caption_label_para(label_text, bold_on, italic_on, style_id):
+        np = ET.Element(f"{W_TAG}p")
+        nppr = ET.SubElement(np, f"{W_TAG}pPr")
+        ET.SubElement(nppr, f"{W_TAG}pStyle").set(f"{W_TAG}val", style_id)
+        lbl_spec = {
+            "align": "靠左", "left_pt": 0.0, "first_line_pt": 0.0,
+            "before_pt": 6.0, "after_pt": 0.0,
+            "line_rule": "倍數行高", "line_val": 1.0,
+        }
+        _set_ppr_layout(nppr, lbl_spec, keep_next=True)
+        nrpr = _find_or_create(nppr, "rPr")
+        _set_rpr_font(nrpr, zh_font, en_font, cap_size, bold_on, color_hex, italic=italic_on)
+        nr = ET.SubElement(np, f"{W_TAG}r")
+        rrpr = ET.SubElement(nr, f"{W_TAG}rPr")
+        _set_rpr_font(rrpr, zh_font, en_font, cap_size, bold_on, color_hex, italic=italic_on)
+        nt = ET.SubElement(nr, f"{W_TAG}t")
+        nt.text = label_text
+        return np
+
     body = root.find(f"{W_TAG}body")
     if body is not None:
-        for p in body.findall(f"{W_TAG}p"):
+        chap_num = 0
+        tbl_in_chap = tbl_total = 0
+        fig_in_chap = fig_total = 0
+
+        # 走訪頂層子節點（保留順序以支援在 TableCaption / ImageCaption 上方插入編號列）
+        for child in list(body):
+            # 2a. 表格內儲存格：取消縮排與凸排，改單行間距
+            if child.tag == f"{W_TAG}tbl":
+                if no_tbl_ind:
+                    for cp in child.findall(f".//{W_TAG}p"):
+                        cppr = cp.find(f"{W_TAG}pPr")
+                        if cppr is None:
+                            cppr = ET.Element(f"{W_TAG}pPr")
+                            cp.insert(0, cppr)
+                        ind = _find_or_create(cppr, "ind")
+                        for attr in ("left", "right", "firstLine", "hanging", "firstLineChars", "leftChars"):
+                            ind.attrib.pop(f"{W_TAG}{attr}", None)
+                        ind.set(f"{W_TAG}left", "0")
+                        ind.set(f"{W_TAG}right", "0")
+                        ind.set(f"{W_TAG}firstLine", "0")
+                        sp = _find_or_create(cppr, "spacing")
+                        sp.set(f"{W_TAG}before", "0")
+                        sp.set(f"{W_TAG}after", "0")
+                        sp.set(f"{W_TAG}line", "240")
+                        sp.set(f"{W_TAG}lineRule", "auto")
+                        for r in cp.findall(f".//{W_TAG}r"):
+                            rpr = r.find(f"{W_TAG}rPr")
+                            if rpr is None:
+                                rpr = ET.Element(f"{W_TAG}rPr")
+                                r.insert(0, rpr)
+                            _set_rpr_font(
+                                rpr, zh_font, en_font, cap_size, False, color_hex,
+                                keep_existing_bold=True,
+                            )
+                continue
+
+            if child.tag != f"{W_TAG}p":
+                continue
+
+            p = child
             ppr = p.find(f"{W_TAG}pPr")
             pstyle = ppr.find(f"{W_TAG}pStyle") if ppr is not None else None
             sid = pstyle.get(f"{W_TAG}val") if pstyle is not None else ""
             text = "".join(t.text or "" for t in p.findall(f".//{W_TAG}t"))
 
+            # 2b. 表標題 / 圖標題（APA 格式：編號獨佔一行在標題上方，粗體／斜體可自訂）
+            if sid in ("TableCaption", "ImageCaption", "Caption"):
+                is_table_cap = (sid == "TableCaption")
+                if is_table_cap:
+                    tbl_in_chap += 1
+                    tbl_total += 1
+                    lbl_bold = bool(tf_cfg.get("tbl_label_bold", True))
+                    lbl_italic = bool(tf_cfg.get("tbl_label_italic", False))
+                    ttl_bold = bool(tf_cfg.get("tbl_title_bold", False))
+                    ttl_italic = bool(tf_cfg.get("tbl_title_italic", True))
+                    has_existing = bool(EXISTING_TBL_LBL_RE.match(text))
+                    lbl_text = _format_cap_label("表", chap_num, tbl_in_chap, tbl_total)
+                else:
+                    fig_in_chap += 1
+                    fig_total += 1
+                    lbl_bold = bool(tf_cfg.get("fig_label_bold", True))
+                    lbl_italic = bool(tf_cfg.get("fig_label_italic", False))
+                    ttl_bold = bool(tf_cfg.get("fig_title_bold", False))
+                    ttl_italic = bool(tf_cfg.get("fig_title_italic", True))
+                    has_existing = bool(EXISTING_FIG_LBL_RE.match(text))
+                    lbl_text = _format_cap_label("圖", chap_num, fig_in_chap, fig_total)
+
+                if auto_cap_num and not has_existing:
+                    lbl_p = _make_caption_label_para(lbl_text, lbl_bold, lbl_italic, sid)
+                    body.insert(list(body).index(p), lbl_p)
+
+                if ppr is None:
+                    ppr = ET.Element(f"{W_TAG}pPr")
+                    p.insert(0, ppr)
+                cap_spec = {
+                    "align": "靠左", "left_pt": 0.0, "first_line_pt": 0.0,
+                    "before_pt": 0.0 if (auto_cap_num and not has_existing) else 6.0,
+                    "after_pt": 3.0,
+                    "line_rule": "倍數行高", "line_val": 1.0,
+                }
+                _set_ppr_layout(ppr, cap_spec, keep_next=is_table_cap)
+                p_rpr = _find_or_create(ppr, "rPr")
+                _set_rpr_font(p_rpr, zh_font, en_font, cap_size, ttl_bold, color_hex, italic=ttl_italic)
+                for r in p.findall(f".//{W_TAG}r"):
+                    rpr = r.find(f"{W_TAG}rPr")
+                    if rpr is None:
+                        rpr = ET.Element(f"{W_TAG}rPr")
+                        r.insert(0, rpr)
+                    _set_rpr_font(rpr, zh_font, en_font, cap_size, ttl_bold, color_hex, italic=ttl_italic)
+                continue
+
             if sid == "Heading1":
                 lvl_key = "h1"
+                if text.strip() not in (REF_TITLE_ZH, REF_TITLE_DEFAULT):
+                    chap_num = _parse_chap_num(text, chap_num)
+                    tbl_in_chap = 0
+                    fig_in_chap = 0
             elif sid == "Heading2":
                 lvl_key = "h2"
             elif sid == "Heading3":
@@ -477,6 +769,24 @@ def _update_document_xml(doc_bytes, cfg):
                 p.insert(0, ppr)
             outline_lvl = {"h1": 0, "h2": 1, "h3": 2}.get(lvl_key)
             _set_ppr_layout(ppr, spec, outline_lvl=outline_lvl, keep_next=(lvl_key in ("h1", "h2", "h3")))
+
+            # 含獨立公式或大型行內公式（分數／加總／矩陣／根號）的段落自動改為單行間距，避免固定行高裁切公式
+            if cfg.get("math_single_space", True):
+                has_display_math = p.find(f".//{M_TAG}oMathPara") is not None
+                has_tall_inline_math = (
+                    not has_display_math
+                    and p.find(f".//{M_TAG}oMath") is not None
+                    and any(p.find(f".//{tag}") is not None for tag in TALL_MATH_TAGS)
+                )
+                if has_display_math or has_tall_inline_math:
+                    sp = _find_or_create(ppr, "spacing")
+                    sp.set(f"{W_TAG}line", "240")
+                    sp.set(f"{W_TAG}lineRule", "auto")
+                if has_display_math:
+                    ind = _find_or_create(ppr, "ind")
+                    ind.set(f"{W_TAG}left", "0")
+                    ind.set(f"{W_TAG}firstLine", "0")
+
             p_rpr = _find_or_create(ppr, "rPr")
             _set_rpr_font(p_rpr, zh_font, en_font, spec["size_pt"], spec["bold"], color_hex)
 
@@ -498,6 +808,353 @@ def _update_document_xml(doc_bytes, cfg):
                 )
 
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+DEFAULT_FRONT_MATTER = {
+    "gen_cover": False,
+    "gen_toc": False,
+    "gen_lot": False,
+    "gen_lof": False,
+    "school_dept": "學校系所名稱",
+    "school_size_pt": 20.0,
+    "program": "碩士在職專班",
+    "program_size_pt": 20.0,
+    "degree_type": "碩士論文",
+    "degree_size_pt": 20.0,
+    "advisor": "指導教授：○○○ 博士",
+    "advisor_size_pt": 18.0,
+    "title_zh": "論文中文題目",
+    "title_zh_size_pt": 24.0,
+    "title_zh_bold": True,
+    "title_en": "",
+    "title_en_size_pt": 14.0,
+    "author": "研究生：○○○ 撰",
+    "author_size_pt": 18.0,
+    "date": "中華民國 115 年 12 月",
+    "date_size_pt": 20.0,
+    "toc_title_size_pt": 20.0,
+    "toc_body_size_pt": 14.0,
+}
+
+
+def _make_cover_para(text, zh_font, en_font, size_pt, bold=False, before_pt=0.0, after_pt=0.0,
+                     line_val=1.5, page_break_after=False):
+    p = ET.Element(f"{W_TAG}p")
+    ppr = ET.SubElement(p, f"{W_TAG}pPr")
+    spec = {
+        "align": "置中", "left_pt": 0.0, "first_line_pt": 0.0,
+        "before_pt": before_pt, "after_pt": after_pt,
+        "line_rule": "倍數行高", "line_val": line_val,
+    }
+    _set_ppr_layout(ppr, spec)
+    prpr = _find_or_create(ppr, "rPr")
+    _set_rpr_font(prpr, zh_font, en_font, size_pt, bold, "000000")
+    r = ET.SubElement(p, f"{W_TAG}r")
+    rrpr = ET.SubElement(r, f"{W_TAG}rPr")
+    _set_rpr_font(rrpr, zh_font, en_font, size_pt, bold, "000000")
+    t = ET.SubElement(r, f"{W_TAG}t")
+    if text.startswith(" ") or text.endswith(" "):
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = text
+    if page_break_after:
+        br_r = ET.SubElement(p, f"{W_TAG}r")
+        ET.SubElement(br_r, f"{W_TAG}br").set(f"{W_TAG}type", "page")
+    return p
+
+
+def _make_page_break_para():
+    p = ET.Element(f"{W_TAG}p")
+    r = ET.SubElement(p, f"{W_TAG}r")
+    ET.SubElement(r, f"{W_TAG}br").set(f"{W_TAG}type", "page")
+    return p
+
+
+def _make_toc_field_para(instr_text, placeholder, zh_font, en_font, size_pt):
+    p = ET.Element(f"{W_TAG}p")
+    ppr = ET.SubElement(p, f"{W_TAG}pPr")
+    spec = {
+        "align": "靠左", "left_pt": 0.0, "first_line_pt": 0.0,
+        "before_pt": 0.0, "after_pt": 0.0,
+        "line_rule": "倍數行高", "line_val": 1.5,
+    }
+    _set_ppr_layout(ppr, spec)
+
+    def _r_with_font():
+        r = ET.SubElement(p, f"{W_TAG}r")
+        rrpr = ET.SubElement(r, f"{W_TAG}rPr")
+        _set_rpr_font(rrpr, zh_font, en_font, size_pt, False, "000000")
+        return r
+
+    r_begin = _r_with_font()
+    fc_begin = ET.SubElement(r_begin, f"{W_TAG}fldChar")
+    fc_begin.set(f"{W_TAG}fldCharType", "begin")
+    fc_begin.set(f"{W_TAG}dirty", "true")
+
+    r_instr = _r_with_font()
+    it = ET.SubElement(r_instr, f"{W_TAG}instrText")
+    it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    it.text = f" {instr_text} "
+
+    r_sep = _r_with_font()
+    ET.SubElement(r_sep, f"{W_TAG}fldChar").set(f"{W_TAG}fldCharType", "separate")
+
+    r_ph = _r_with_font()
+    pt = ET.SubElement(r_ph, f"{W_TAG}t")
+    pt.text = placeholder
+
+    r_end = _r_with_font()
+    ET.SubElement(r_end, f"{W_TAG}fldChar").set(f"{W_TAG}fldCharType", "end")
+    return p
+
+
+def _enable_update_fields_xml(settings_bytes):
+    _register_xml_namespaces(settings_bytes)
+    root = ET.fromstring(settings_bytes)
+    uf = root.find(f"{W_TAG}updateFields")
+    if uf is None:
+        uf = ET.SubElement(root, f"{W_TAG}updateFields")
+    uf.set(f"{W_TAG}val", "true")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _make_tc_field_runs(entry_text, flag_char, level=1):
+    """建立 Word TC（目錄項目）功能變數 runs，供表次 (\\f t) 與圖次 (\\f f) 100% 精準抓取。
+    注意：TC 欄位本身在 Word 中即為不可見項目，不可加上 w:vanish，否則 Word 更新目錄時會忽略。
+    """
+    safe = entry_text.replace("\\", "\\\\").replace('"', '\\"')
+    runs = []
+
+    r1 = ET.Element(f"{W_TAG}r")
+    ET.SubElement(r1, f"{W_TAG}fldChar").set(f"{W_TAG}fldCharType", "begin")
+    runs.append(r1)
+
+    r2 = ET.Element(f"{W_TAG}r")
+    it = ET.SubElement(r2, f"{W_TAG}instrText")
+    it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    it.text = f' TC "{safe}" \\f {flag_char} \\l "{level}" '
+    runs.append(r2)
+
+    r3 = ET.Element(f"{W_TAG}r")
+    ET.SubElement(r3, f"{W_TAG}fldChar").set(f"{W_TAG}fldCharType", "end")
+    runs.append(r3)
+    return runs
+
+
+def _update_toc_styles_xml(styles_bytes, zh_font, en_font, toc_size_pt, content_width_twips=8838):
+    """確保 word/styles.xml 具備 TOC1/TOC2/TOC3 樣式，含右對齊前導點定位點以正確顯示頁碼。"""
+    _register_xml_namespaces(styles_bytes)
+    root = ET.fromstring(styles_bytes)
+    toc_defs = [
+        ("TOC1", "toc 1", 0.0),
+        ("TOC2", "toc 2", 42.0),
+        ("TOC3", "toc 3", 70.0),
+    ]
+    existing_by_id = {st.get(f"{W_TAG}styleId"): st for st in root.findall(f"{W_TAG}style")}
+
+    for sid, cname, indent_pt in toc_defs:
+        st = existing_by_id.get(sid)
+        if st is None:
+            st = ET.SubElement(root, f"{W_TAG}style")
+            st.set(f"{W_TAG}type", "paragraph")
+            st.set(f"{W_TAG}styleId", sid)
+            ET.SubElement(st, f"{W_TAG}name").set(f"{W_TAG}val", cname)
+            ET.SubElement(st, f"{W_TAG}basedOn").set(f"{W_TAG}val", "Normal")
+            ET.SubElement(st, f"{W_TAG}autoRedefine")
+        ppr = _find_or_create(st, "pPr")
+        spec = {
+            "align": "靠左", "left_pt": indent_pt, "first_line_pt": 0.0,
+            "before_pt": 0.0, "after_pt": 2.0,
+            "line_rule": "倍數行高", "line_val": 1.5,
+        }
+        _set_ppr_layout(ppr, spec)
+        tabs = _find_or_create(ppr, "tabs")
+        for old_tab in list(tabs):
+            tabs.remove(old_tab)
+        tab = ET.SubElement(tabs, f"{W_TAG}tab")
+        tab.set(f"{W_TAG}val", "right")
+        tab.set(f"{W_TAG}leader", "dot")
+        tab.set(f"{W_TAG}pos", str(int(content_width_twips)))
+        rpr = _find_or_create(st, "rPr")
+        _set_rpr_font(rpr, zh_font, en_font, toc_size_pt, False, "000000")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _inject_caption_tc_fields(body, gen_lot, gen_lof):
+    """掃描內文中的表標題與圖標題，注入隱藏 TC 功能變數（合併兩行式 APA 編號與標題為單行項目）。"""
+    if not (gen_lot or gen_lof):
+        return
+    children = list(body)
+    n = len(children)
+    i = 0
+    while i < n:
+        el = children[i]
+        if el.tag != f"{W_TAG}p":
+            i += 1
+            continue
+        ps = el.find(f"{W_TAG}pPr/{W_TAG}pStyle")
+        sid = ps.get(f"{W_TAG}val") if ps is not None else ""
+        txt = "".join(t.text or "" for t in el.findall(f".//{W_TAG}t")).strip()
+
+        if gen_lot and sid == "TableCaption" and txt:
+            # 若為兩行式 APA（本段僅「表 X.Y」，下一段為同為 TableCaption 的標題），合併為單一表次項目
+            if i + 1 < n and children[i + 1].tag == f"{W_TAG}p":
+                nps = children[i + 1].find(f"{W_TAG}pPr/{W_TAG}pStyle")
+                nsid = nps.get(f"{W_TAG}val") if nps is not None else ""
+                ntxt = "".join(t.text or "" for t in children[i + 1].findall(f".//{W_TAG}t")).strip()
+                if nsid == "TableCaption" and ntxt and EXISTING_TBL_LBL_RE.fullmatch(txt):
+                    for r in _make_tc_field_runs(f"{txt}　{ntxt}", "t", 1):
+                        children[i + 1].append(r)
+                    i += 2
+                    continue
+            for r in _make_tc_field_runs(txt, "t", 1):
+                el.append(r)
+        elif gen_lof and sid in ("ImageCaption", "Caption") and txt:
+            if i + 1 < n and children[i + 1].tag == f"{W_TAG}p":
+                nps = children[i + 1].find(f"{W_TAG}pPr/{W_TAG}pStyle")
+                nsid = nps.get(f"{W_TAG}val") if nps is not None else ""
+                ntxt = "".join(t.text or "" for t in children[i + 1].findall(f".//{W_TAG}t")).strip()
+                if nsid in ("ImageCaption", "Caption") and ntxt and EXISTING_FIG_LBL_RE.fullmatch(txt):
+                    for r in _make_tc_field_runs(f"{txt}　{ntxt}", "f", 1):
+                        children[i + 1].append(r)
+                    i += 2
+                    continue
+            for r in _make_tc_field_runs(txt, "f", 1):
+                el.append(r)
+        i += 1
+
+
+def insert_front_matter_docx(docx_path, fm_cfg, layout_cfg=None):
+    """依使用者勾選於 Word 文件最前方插入：論文封面、目次、表次、圖次（各自獨立一頁）。"""
+    if not fm_cfg:
+        return []
+    gen_cover = bool(fm_cfg.get("gen_cover"))
+    gen_toc = bool(fm_cfg.get("gen_toc"))
+    gen_lot = bool(fm_cfg.get("gen_lot"))
+    gen_lof = bool(fm_cfg.get("gen_lof"))
+    if not (gen_cover or gen_toc or gen_lot or gen_lof):
+        return []
+
+    zh_font = (layout_cfg or {}).get("fonts", {}).get("chinese", "標楷體")
+    en_font = (layout_cfg or {}).get("fonts", {}).get("english", "Times New Roman")
+    toc_title_sz = float(fm_cfg.get("toc_title_size_pt", 20.0))
+    toc_body_sz = float(fm_cfg.get("toc_body_size_pt", 14.0))
+
+    front_nodes = []
+    added_labels = []
+
+    if gen_cover:
+        added_labels.append("封面")
+        if fm_cfg.get("school_dept", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["school_dept"].strip(), zh_font, en_font,
+                float(fm_cfg.get("school_size_pt", 20.0)), bold=False, before_pt=18.0, after_pt=4.0,
+            ))
+        if fm_cfg.get("program", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["program"].strip(), zh_font, en_font,
+                float(fm_cfg.get("program_size_pt", 20.0)), bold=False, before_pt=0.0, after_pt=4.0,
+            ))
+        if fm_cfg.get("degree_type", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["degree_type"].strip(), zh_font, en_font,
+                float(fm_cfg.get("degree_size_pt", 20.0)), bold=False, before_pt=0.0, after_pt=0.0,
+            ))
+        if fm_cfg.get("advisor", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["advisor"].strip(), zh_font, en_font,
+                float(fm_cfg.get("advisor_size_pt", 18.0)), bold=False, before_pt=48.0, after_pt=0.0,
+            ))
+        if fm_cfg.get("title_zh", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["title_zh"].strip(), zh_font, en_font,
+                float(fm_cfg.get("title_zh_size_pt", 24.0)),
+                bold=bool(fm_cfg.get("title_zh_bold", True)), before_pt=60.0, after_pt=8.0,
+            ))
+        if fm_cfg.get("title_en", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["title_en"].strip(), zh_font, en_font,
+                float(fm_cfg.get("title_en_size_pt", 14.0)), bold=False, before_pt=4.0, after_pt=0.0,
+            ))
+        if fm_cfg.get("author", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["author"].strip(), zh_font, en_font,
+                float(fm_cfg.get("author_size_pt", 18.0)), bold=False, before_pt=84.0, after_pt=12.0,
+            ))
+        if fm_cfg.get("date", "").strip():
+            front_nodes.append(_make_cover_para(
+                fm_cfg["date"].strip(), zh_font, en_font,
+                float(fm_cfg.get("date_size_pt", 20.0)), bold=False, before_pt=18.0, after_pt=0.0,
+            ))
+        front_nodes.append(_make_page_break_para())
+
+    if gen_toc:
+        added_labels.append("目次")
+        front_nodes.append(_make_cover_para("目次", zh_font, en_font, toc_title_sz, bold=True, before_pt=0.0, after_pt=12.0))
+        front_nodes.append(_make_toc_field_para(
+            'TOC \\o "1-3" \\h \\u',
+            "（開啟 Word 提示更新功能變數時點「是」，或按右鍵→更新功能變數以顯示目次與頁碼）",
+            zh_font, en_font, toc_body_sz,
+        ))
+        front_nodes.append(_make_page_break_para())
+
+    if gen_lot:
+        added_labels.append("表次")
+        front_nodes.append(_make_cover_para("表次", zh_font, en_font, toc_title_sz, bold=True, before_pt=0.0, after_pt=12.0))
+        front_nodes.append(_make_toc_field_para(
+            'TOC \\f t \\h',
+            "（開啟 Word 提示更新功能變數時點「是」，或按右鍵→更新功能變數以顯示表次與頁碼）",
+            zh_font, en_font, toc_body_sz,
+        ))
+        front_nodes.append(_make_page_break_para())
+
+    if gen_lof:
+        added_labels.append("圖次")
+        front_nodes.append(_make_cover_para("圖次", zh_font, en_font, toc_title_sz, bold=True, before_pt=0.0, after_pt=12.0))
+        front_nodes.append(_make_toc_field_para(
+            'TOC \\f f \\h',
+            "（開啟 Word 提示更新功能變數時點「是」，或按右鍵→更新功能變數以顯示圖次與頁碼）",
+            zh_font, en_font, toc_body_sz,
+        ))
+        front_nodes.append(_make_page_break_para())
+
+    # 依頁面寬度與左右邊界計算 TOC 右對齊前導點位置
+    page_cfg = (layout_cfg or {}).get("page", DEFAULT_LAYOUT_SETTINGS["page"])
+    pw, ph = PAPER_SIZES_TWIPS.get(page_cfg.get("paper_size", ""), (12240, 15840))
+    if page_cfg.get("orientation") == "橫向":
+        pw = ph
+    left_tw = int(_cm_to_twips(page_cfg.get("margin_left_cm", 3.0)))
+    right_tw = int(_cm_to_twips(page_cfg.get("margin_right_cm", 3.0)))
+    content_width_twips = max(4000, pw - left_tw - right_tw)
+
+    need_fields = gen_toc or gen_lot or gen_lof
+    fd, tmp_path = tempfile.mkstemp(suffix=".docx", dir=os.path.dirname(docx_path) or None)
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/document.xml":
+                    _register_xml_namespaces(data)
+                    root = ET.fromstring(data)
+                    body = root.find(f"{W_TAG}body")
+                    if body is not None:
+                        _inject_caption_tc_fields(body, gen_lot, gen_lof)
+                        for idx, node in enumerate(front_nodes):
+                            body.insert(idx, node)
+                    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                elif need_fields and item.filename == "word/settings.xml":
+                    data = _enable_update_fields_xml(data)
+                elif need_fields and item.filename == "word/styles.xml":
+                    data = _update_toc_styles_xml(data, zh_font, en_font, toc_body_sz, content_width_twips)
+                zout.writestr(item, data)
+        os.replace(tmp_path, docx_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return added_labels
 
 
 def apply_docx_layout(docx_path, layout_cfg):
@@ -1004,17 +1661,22 @@ class ConverterApp:
         self.files = []
         self.busy = False
 
-        self.output_dir = tk.StringVar()
-        self.template_path = tk.StringVar()
-        self.csl_path = tk.StringVar()
+        saved = load_saved_settings()
+        gen = saved.get("general", {})
+
+        self.output_dir = tk.StringVar(value=gen.get("output_dir", ""))
+        self.template_path = tk.StringVar(value=gen.get("template_path", ""))
+        self.csl_path = tk.StringVar(value=gen.get("csl_path", ""))
         self.bib_manual = []
         self.bib_text = tk.StringVar(value=self._bib_auto_text())
-        self.ref_title_on = tk.BooleanVar(value=True)
-        self.bilingual_apa_on = tk.BooleanVar(value=os.path.isfile(BILINGUAL_LUA))
-        self.audit_mark_on = tk.BooleanVar(value=True)
+        self.ref_title_on = tk.BooleanVar(value=bool(gen.get("ref_title_on", True)))
+        self.bilingual_apa_on = tk.BooleanVar(value=bool(gen.get("bilingual_apa_on", os.path.isfile(BILINGUAL_LUA))))
+        self.audit_mark_on = tk.BooleanVar(value=bool(gen.get("audit_mark_on", True)))
+        self.merge_tex_on = tk.BooleanVar(value=bool(gen.get("merge_tex_on", False)))
         self.count_text = tk.StringVar(value="尚未載入檔案")
 
-        self._init_layout_vars()
+        self._init_layout_vars(saved.get("layout"))
+        self._init_front_matter_vars(saved.get("front_matter"))
 
         self.pandoc_version = get_pandoc_version()
 
@@ -1024,7 +1686,10 @@ class ConverterApp:
         self._build_layout()
         self._bind_drop()
         self._refresh_pandoc_pill()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.log("程式已啟動。拖曳 .tex 至視窗，或點擊「選擇 .tex」開始。", "info")
+        if saved:
+            self.log(f"已自動載入上次儲存的設定（{os.path.basename(_get_settings_path())}）。", "dim")
         if not self.dnd_active:
             self.log("拖曳功能未啟用，請使用「＋ 選擇 .tex」按鈕選檔。", "dim")
         ver = pandoc_major_minor(self.pandoc_version)
@@ -1035,8 +1700,12 @@ class ConverterApp:
     # --- 視窗與樣式 ---
     def _setup_window(self):
         self.root.title(APP_TITLE)
-        self.root.geometry("1100x800")
-        self.root.minsize(960, 680)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        win_w = min(1180, max(980, sw - 120))
+        win_h = min(840, max(700, sh - 100))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(960, 660)
         self.root.resizable(True, True)
         self.root.configure(bg=C["canvas"])
         self.style = ttk.Style(self.root)
@@ -1072,9 +1741,24 @@ class ConverterApp:
             foreground=[("selected", C["accent"])],
         )
 
-    def _init_layout_vars(self):
-        cfg = copy.deepcopy(DEFAULT_LAYOUT_SETTINGS)
+    def _init_layout_vars(self, saved_layout=None):
+        cfg = _deep_merge(DEFAULT_LAYOUT_SETTINGS, saved_layout or {})
         self.layout_enabled = tk.BooleanVar(value=cfg["enabled"])
+        self.math_single_space = tk.BooleanVar(value=cfg.get("math_single_space", True))
+        tf = cfg["table_figure"]
+        self.tf_vars = {
+            "no_table_indent": tk.BooleanVar(value=bool(tf["no_table_indent"])),
+            "auto_caption_num": tk.BooleanVar(value=bool(tf["auto_caption_num"])),
+            "num_format": tk.StringVar(value=tf["num_format"]),
+            "tbl_label_bold": tk.BooleanVar(value=bool(tf["tbl_label_bold"])),
+            "tbl_label_italic": tk.BooleanVar(value=bool(tf["tbl_label_italic"])),
+            "tbl_title_bold": tk.BooleanVar(value=bool(tf["tbl_title_bold"])),
+            "tbl_title_italic": tk.BooleanVar(value=bool(tf["tbl_title_italic"])),
+            "fig_label_bold": tk.BooleanVar(value=bool(tf["fig_label_bold"])),
+            "fig_label_italic": tk.BooleanVar(value=bool(tf["fig_label_italic"])),
+            "fig_title_bold": tk.BooleanVar(value=bool(tf["fig_title_bold"])),
+            "fig_title_italic": tk.BooleanVar(value=bool(tf["fig_title_italic"])),
+        }
         self.page_vars = {k: tk.StringVar(value=str(v)) for k, v in cfg["page"].items()}
         self.font_vars = {k: tk.StringVar(value=str(v)) for k, v in cfg["fonts"].items()}
         self.level_vars = {}
@@ -1094,6 +1778,10 @@ class ConverterApp:
 
     def _apply_layout_preset(self, preset_cfg, label):
         self.layout_enabled.set(bool(preset_cfg.get("enabled", True)))
+        self.math_single_space.set(bool(preset_cfg.get("math_single_space", True)))
+        for k, v in preset_cfg.get("table_figure", {}).items():
+            if k in self.tf_vars:
+                self.tf_vars[k].set(v)
         for k, v in preset_cfg["page"].items():
             if k in self.page_vars:
                 self.page_vars[k].set(str(v))
@@ -1113,6 +1801,111 @@ class ConverterApp:
             lv["line_rule"].set(spec["line_rule"])
             lv["line_val"].set(str(spec["line_val"]))
         self.log(f"版面設定已套用：{label}", "info")
+
+    def _init_front_matter_vars(self, saved_fm=None):
+        fm = _deep_merge(DEFAULT_FRONT_MATTER, saved_fm or {})
+        self.fm_vars = {
+            "gen_cover": tk.BooleanVar(value=bool(fm["gen_cover"])),
+            "gen_toc": tk.BooleanVar(value=bool(fm["gen_toc"])),
+            "gen_lot": tk.BooleanVar(value=bool(fm["gen_lot"])),
+            "gen_lof": tk.BooleanVar(value=bool(fm["gen_lof"])),
+            "school_dept": tk.StringVar(value=str(fm["school_dept"])),
+            "school_size_pt": tk.StringVar(value=str(fm["school_size_pt"])),
+            "program": tk.StringVar(value=str(fm["program"])),
+            "program_size_pt": tk.StringVar(value=str(fm["program_size_pt"])),
+            "degree_type": tk.StringVar(value=str(fm["degree_type"])),
+            "degree_size_pt": tk.StringVar(value=str(fm["degree_size_pt"])),
+            "advisor": tk.StringVar(value=str(fm["advisor"])),
+            "advisor_size_pt": tk.StringVar(value=str(fm["advisor_size_pt"])),
+            "title_zh": tk.StringVar(value=str(fm["title_zh"])),
+            "title_zh_size_pt": tk.StringVar(value=str(fm["title_zh_size_pt"])),
+            "title_zh_bold": tk.BooleanVar(value=bool(fm["title_zh_bold"])),
+            "title_en": tk.StringVar(value=str(fm["title_en"])),
+            "title_en_size_pt": tk.StringVar(value=str(fm["title_en_size_pt"])),
+            "author": tk.StringVar(value=str(fm["author"])),
+            "author_size_pt": tk.StringVar(value=str(fm["author_size_pt"])),
+            "date": tk.StringVar(value=str(fm["date"])),
+            "date_size_pt": tk.StringVar(value=str(fm["date_size_pt"])),
+            "toc_title_size_pt": tk.StringVar(value=str(fm["toc_title_size_pt"])),
+            "toc_body_size_pt": tk.StringVar(value=str(fm["toc_body_size_pt"])),
+        }
+
+    def _reset_front_matter_default(self):
+        for k, v in DEFAULT_FRONT_MATTER.items():
+            if k in self.fm_vars:
+                self.fm_vars[k].set(v if isinstance(v, bool) else str(v))
+        self.log("封面與目錄設定已重設為預設範本（臺北市立大學教評所碩士論文）。", "info")
+
+    def _collect_front_matter_settings(self):
+        def _pos_flt(key, label):
+            raw = self.fm_vars[key].get().strip()
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"「{label}」須為數字（目前為：{raw!r}）") from exc
+            if val <= 0:
+                raise ValueError(f"「{label}」須大於 0")
+            return val
+
+        return {
+            "gen_cover": bool(self.fm_vars["gen_cover"].get()),
+            "gen_toc": bool(self.fm_vars["gen_toc"].get()),
+            "gen_lot": bool(self.fm_vars["gen_lot"].get()),
+            "gen_lof": bool(self.fm_vars["gen_lof"].get()),
+            "school_dept": self.fm_vars["school_dept"].get(),
+            "school_size_pt": _pos_flt("school_size_pt", "學校系所字級"),
+            "program": self.fm_vars["program"].get(),
+            "program_size_pt": _pos_flt("program_size_pt", "班別字級"),
+            "degree_type": self.fm_vars["degree_type"].get(),
+            "degree_size_pt": _pos_flt("degree_size_pt", "學位論文類型字級"),
+            "advisor": self.fm_vars["advisor"].get(),
+            "advisor_size_pt": _pos_flt("advisor_size_pt", "指導教授字級"),
+            "title_zh": self.fm_vars["title_zh"].get(),
+            "title_zh_size_pt": _pos_flt("title_zh_size_pt", "中文題目字級"),
+            "title_zh_bold": bool(self.fm_vars["title_zh_bold"].get()),
+            "title_en": self.fm_vars["title_en"].get(),
+            "title_en_size_pt": _pos_flt("title_en_size_pt", "英文題目字級"),
+            "author": self.fm_vars["author"].get(),
+            "author_size_pt": _pos_flt("author_size_pt", "研究生字級"),
+            "date": self.fm_vars["date"].get(),
+            "date_size_pt": _pos_flt("date_size_pt", "日期字級"),
+            "toc_title_size_pt": _pos_flt("toc_title_size_pt", "目次／表次／圖次標題字級"),
+            "toc_body_size_pt": _pos_flt("toc_body_size_pt", "目次／表次／圖次內文字級"),
+        }
+
+    def _save_all_settings(self, quiet=True):
+        try:
+            layout_cfg = self._collect_layout_settings()
+            fm_cfg = self._collect_front_matter_settings()
+        except ValueError as e:
+            if not quiet:
+                messagebox.showwarning("設定數值錯誤", str(e))
+            return False
+        payload = {
+            "general": {
+                "output_dir": self.output_dir.get(),
+                "template_path": self.template_path.get(),
+                "csl_path": self.csl_path.get(),
+                "ref_title_on": bool(self.ref_title_on.get()),
+                "bilingual_apa_on": bool(self.bilingual_apa_on.get()),
+                "audit_mark_on": bool(self.audit_mark_on.get()),
+                "merge_tex_on": bool(self.merge_tex_on.get()),
+            },
+            "layout": layout_cfg,
+            "front_matter": fm_cfg,
+        }
+        saved_path = save_user_settings(payload)
+        if not quiet:
+            if saved_path:
+                self.log(f"已儲存所有設定至：{saved_path}", "ok")
+                messagebox.showinfo("已儲存", f"設定已儲存！下次開啟程式將自動帶入。\n\n{saved_path}")
+            else:
+                messagebox.showwarning("儲存失敗", "無法寫入設定檔，請確認資料夾權限。")
+        return bool(saved_path)
+
+    def _on_close(self):
+        self._save_all_settings(quiet=True)
+        self.root.destroy()
 
     def _reset_layout_thesis_default(self):
         self._apply_layout_preset(copy.deepcopy(DEFAULT_LAYOUT_SETTINGS), "論文原檔預設（1-3張-20261130.docx）")
@@ -1183,6 +1976,20 @@ class ConverterApp:
             }
         return {
             "enabled": bool(self.layout_enabled.get()),
+            "math_single_space": bool(self.math_single_space.get()),
+            "table_figure": {
+                "no_table_indent": bool(self.tf_vars["no_table_indent"].get()),
+                "auto_caption_num": bool(self.tf_vars["auto_caption_num"].get()),
+                "num_format": self.tf_vars["num_format"].get(),
+                "tbl_label_bold": bool(self.tf_vars["tbl_label_bold"].get()),
+                "tbl_label_italic": bool(self.tf_vars["tbl_label_italic"].get()),
+                "tbl_title_bold": bool(self.tf_vars["tbl_title_bold"].get()),
+                "tbl_title_italic": bool(self.tf_vars["tbl_title_italic"].get()),
+                "fig_label_bold": bool(self.tf_vars["fig_label_bold"].get()),
+                "fig_label_italic": bool(self.tf_vars["fig_label_italic"].get()),
+                "fig_title_bold": bool(self.tf_vars["fig_title_bold"].get()),
+                "fig_title_italic": bool(self.tf_vars["fig_title_italic"].get()),
+            },
             "page": page,
             "fonts": fonts,
             "levels": levels,
@@ -1218,26 +2025,38 @@ class ConverterApp:
         return lbl
 
     def _field(self, parent, row, label, var, command, btn_text, hint="", extra=None):
-        tk.Label(parent, text=label, font=F["body"], fg=C["ink"], bg=C["surface"]).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        head = tk.Frame(parent, bg=C["surface"])
+        head.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(8 if row > 0 else 0, 0))
+        tk.Label(head, text=label, font=F["body"], fg=C["ink"], bg=C["surface"]).pack(side="left")
+        if extra:
+            extra(head).pack(side="right")
         entry = tk.Entry(
             parent, textvariable=var, state="readonly", readonlybackground=C["inset"],
             fg=C["ink"], relief="flat", highlightthickness=1, highlightbackground=C["line"],
             highlightcolor=C["accent"], font=F["small"],
         )
-        entry.grid(row=row + 1, column=0, sticky="ew", pady=(5, 0), ipady=5)
-        self._button(parent, btn_text, command).grid(row=row + 1, column=1, padx=(8, 0), pady=(5, 0))
+        entry.grid(row=row + 1, column=0, sticky="ew", pady=(3, 0), ipady=3)
+        btn = self._button(parent, btn_text, command)
+        btn.configure(padx=12, pady=4, font=F["small"])
+        btn.grid(row=row + 1, column=1, padx=(8, 0), pady=(3, 0))
         next_row = row + 2
         if hint:
-            tk.Label(parent, text=hint, font=F["small"], fg=C["ink_mute"], bg=C["surface"],
-                     wraplength=380, justify="left").grid(row=next_row, column=0, columnspan=2,
-                                                          sticky="w", pady=(4, 0))
-            next_row += 1
-        if extra:
-            extra_widget = extra(parent)
-            extra_widget.grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(2, 0))
+            lbl_hint = tk.Label(
+                parent, text=hint, font=F["small"], fg=C["ink_mute"], bg=C["surface"],
+                justify="left", anchor="w",
+            )
+            lbl_hint.grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+            lbl_hint.bind("<Configure>", lambda e, w=lbl_hint: w.config(wraplength=max(200, e.width - 4)))
             next_row += 1
         return next_row
+
+    def _bind_mousewheel(self, canvas, widget):
+        """滑鼠移入可捲動區域時啟用滾輪捲動。"""
+        def _on_wheel(event):
+            if canvas.bbox("all") and canvas.bbox("all")[3] > canvas.winfo_height():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        widget.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_wheel))
+        widget.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
 
     # --- 版面 ---
     def _build_layout(self):
@@ -1261,23 +2080,125 @@ class ConverterApp:
         self.notebook.add(tab_convert, text="  轉換作業  ")
         body = tk.Frame(tab_convert, bg=C["canvas"])
         body.pack(fill="both", expand=True, pady=(10, 0))
-        body.columnconfigure(0, weight=3, uniform="col")
-        body.columnconfigure(1, weight=2, uniform="col")
+        body.columnconfigure(0, weight=11, uniform="col")
+        body.columnconfigure(1, weight=10, uniform="col")
         body.rowconfigure(0, weight=1)
 
         self._build_files_card(body)
         self._build_settings_card(body)
         self._build_action_bar(body)
 
-        # 分頁 2：版面與格式設定
+        # 分頁 2：封面與目錄
+        tab_front = tk.Frame(self.notebook, bg=C["canvas"])
+        self.notebook.add(tab_front, text="  封面與目錄  ")
+        self._build_front_matter_tab(tab_front)
+
+        # 分頁 3：版面與格式設定
         tab_layout = tk.Frame(self.notebook, bg=C["canvas"])
         self.notebook.add(tab_layout, text="  版面與格式設定  ")
         self._build_layout_settings_tab(tab_layout)
 
-        # 分頁 3：執行紀錄
-        tab_log = tk.Frame(self.notebook, bg=C["canvas"])
-        self.notebook.add(tab_log, text="  執行紀錄  ")
-        self._build_log_tab(tab_log)
+        # 分頁 4：執行紀錄
+        self.tab_log = tk.Frame(self.notebook, bg=C["canvas"])
+        self.notebook.add(self.tab_log, text="  執行紀錄  ")
+        self._build_log_tab(self.tab_log)
+
+    def _build_front_matter_tab(self, parent):
+        canvas = tk.Canvas(parent, bg=C["canvas"], highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview, style="Vertical.TScrollbar")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True, pady=(10, 0))
+        sb.pack(side="right", fill="y", pady=(10, 0))
+
+        wrap = tk.Frame(canvas, bg=C["canvas"])
+        win_id = canvas.create_window((0, 0), window=wrap, anchor="nw")
+        wrap.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        self._bind_mousewheel(canvas, wrap)
+
+        # Card 1: 前置頁面產生開關
+        c_sw, b_sw = self._card(wrap, "FRONT MATTER", "前置頁面自動產生開關（各自獨立一頁）")
+        c_sw.pack(fill="x", pady=(0, 10))
+
+        row_sw = tk.Frame(b_sw, bg=C["surface"])
+        row_sw.pack(fill="x")
+        for lbl, key in [
+            ("產生論文封面", "gen_cover"),
+            ("產生目次（標題 1–3）", "gen_toc"),
+            ("產生表次（表標題）", "gen_lot"),
+            ("產生圖次（圖標題）", "gen_lof"),
+        ]:
+            tk.Checkbutton(
+                row_sw, text=lbl, variable=self.fm_vars[key],
+                bg=C["surface"], activebackground=C["surface"],
+                selectcolor=C["surface"], fg=C["ink"], font=F["body"],
+            ).pack(side="left", padx=(0, 18))
+
+        self._button(row_sw, "立即儲存設定", lambda: self._save_all_settings(quiet=False), primary=True).pack(side="right")
+        self._button(row_sw, "重設為預設範本", self._reset_front_matter_default).pack(side="right", padx=(0, 8))
+
+        tk.Label(
+            b_sw,
+            text="提示：目次／表次／圖次為 Word 原生功能變數，開啟 Word 跳出「是否更新功能變數」時點選「是」即可載入正確頁碼；關閉程式或轉換時會自動記憶所有設定。",
+            font=F["small"], fg=C["ink_mute"], bg=C["surface"], wraplength=960, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        # Card 2: 封面內容與字級設定
+        c_cv, b_cv = self._card(wrap, "COVER", "論文封面內容與字體大小設定（依北市大教評所論文規範）")
+        c_cv.pack(fill="x", pady=(0, 10))
+        b_cv.columnconfigure(1, weight=1)
+
+        def _txt_entry(p, var, width=48):
+            return tk.Entry(
+                p, textvariable=var, width=width, bg=C["inset"], fg=C["ink"],
+                relief="flat", highlightthickness=1, highlightbackground=C["line"],
+                highlightcolor=C["accent"], font=F["body"],
+            )
+
+        def _sz_entry(p, var):
+            return tk.Entry(
+                p, textvariable=var, width=6, bg=C["inset"], fg=C["ink"],
+                relief="flat", highlightthickness=1, highlightbackground=C["line"],
+                highlightcolor=C["accent"], font=F["small"], justify="center",
+            )
+
+        cover_fields = [
+            ("學校系所名稱", "school_dept", "school_size_pt", None),
+            ("班別（選填，留空省略）", "program", "program_size_pt", None),
+            ("學位論文類型", "degree_type", "degree_size_pt", None),
+            ("指導教授", "advisor", "advisor_size_pt", None),
+            ("中文題目", "title_zh", "title_zh_size_pt", "title_zh_bold"),
+            ("英文題目（選填）", "title_en", "title_en_size_pt", None),
+            ("研究生", "author", "author_size_pt", None),
+            ("日期", "date", "date_size_pt", None),
+        ]
+        for r_i, (lbl, t_key, s_key, bold_key) in enumerate(cover_fields):
+            tk.Label(b_cv, text=lbl, font=F["small"], fg=C["ink_soft"], bg=C["surface"]).grid(
+                row=r_i, column=0, sticky="w", pady=5, padx=(0, 10))
+            _txt_entry(b_cv, self.fm_vars[t_key]).grid(row=r_i, column=1, sticky="ew", pady=5, ipady=4)
+            tk.Label(b_cv, text="字級(pt)", font=F["small"], fg=C["ink_soft"], bg=C["surface"]).grid(
+                row=r_i, column=2, sticky="e", padx=(14, 4), pady=5)
+            _sz_entry(b_cv, self.fm_vars[s_key]).grid(row=r_i, column=3, pady=5, ipady=4)
+            if bold_key:
+                tk.Checkbutton(
+                    b_cv, text="粗體", variable=self.fm_vars[bold_key],
+                    bg=C["surface"], activebackground=C["surface"],
+                    selectcolor=C["surface"], fg=C["ink"], font=F["small"],
+                ).grid(row=r_i, column=4, padx=(10, 0), pady=5, sticky="w")
+
+        # Card 3: 目次／表次／圖次字級設定
+        c_toc, b_toc = self._card(wrap, "TOC / LOT / LOF", "目次、表次與圖次字體設定")
+        c_toc.pack(fill="x", pady=(0, 12))
+        r_toc = tk.Frame(b_toc, bg=C["surface"])
+        r_toc.pack(fill="x")
+        tk.Label(r_toc, text="頁面標題字級（目次／表次／圖次，pt）：", font=F["small"],
+                 fg=C["ink_soft"], bg=C["surface"]).pack(side="left")
+        _sz_entry(r_toc, self.fm_vars["toc_title_size_pt"]).pack(side="left", padx=(4, 24), ipady=3)
+        tk.Label(r_toc, text="目錄清單內容字級（pt）：", font=F["small"],
+                 fg=C["ink_soft"], bg=C["surface"]).pack(side="left")
+        _sz_entry(r_toc, self.fm_vars["toc_body_size_pt"]).pack(side="left", padx=(4, 16), ipady=3)
+        tk.Label(r_toc, text="（字型沿用「版面與格式設定」之中英文字型，預設標楷體＋Times New Roman）",
+                 font=F["small"], fg=C["ink_mute"], bg=C["surface"]).pack(side="left")
 
     def _build_layout_settings_tab(self, parent):
         # 可捲動容器，避免小螢幕被裁切
@@ -1291,6 +2212,7 @@ class ConverterApp:
         win_id = canvas.create_window((0, 0), window=inner_wrap, anchor="nw")
         inner_wrap.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        self._bind_mousewheel(canvas, inner_wrap)
 
         # 頂部啟用與預設按鈕列
         top_bar = tk.Frame(inner_wrap, bg=C["surface"], highlightbackground=C["line"], highlightthickness=1)
@@ -1305,6 +2227,15 @@ class ConverterApp:
         ).pack(side="left")
         self._button(top_in, "套用 A4 統一建議值", self._apply_layout_a4_unified).pack(side="right", padx=(8, 0))
         self._button(top_in, "重設為論文預設", self._reset_layout_thesis_default).pack(side="right")
+
+        top_sub = tk.Frame(top_bar, bg=C["surface"])
+        top_sub.pack(fill="x", padx=20, pady=(0, 10))
+        tk.Checkbutton(
+            top_sub,
+            text="含公式段落自動改為「單行間距」（避免固定行高裁切分數、加總、矩陣等公式上下緣，獨立公式並自動取消首行縮排）",
+            variable=self.math_single_space, bg=C["surface"], activebackground=C["surface"],
+            selectcolor=C["surface"], fg=C["ink_soft"], font=F["small"], anchor="w",
+        ).pack(side="left")
 
         # 上排兩張卡片：頁面與邊界 + 字型
         top_grid = tk.Frame(inner_wrap, bg=C["canvas"])
@@ -1413,6 +2344,62 @@ class ConverterApp:
             font=F["small"], fg=C["ink_mute"], bg=C["surface"], wraplength=920, justify="left",
         ).grid(row=len(HIERARCHY_LABELS) + 1, column=0, columnspan=10, sticky="w", pady=(10, 0))
 
+        # Card 4: 表格與圖表標題（APA 格式）
+        c_tf, b_tf = self._card(inner_wrap, "TABLES & FIGURES", "表格與圖表標題設定（APA 格式）")
+        c_tf.pack(fill="x", pady=(0, 12))
+
+        tf_top = tk.Frame(b_tf, bg=C["surface"])
+        tf_top.pack(fill="x", pady=(0, 8))
+        tk.Checkbutton(
+            tf_top,
+            text="表格儲存格取消縮排與凸排（改為零縮排、單行間距，避免窄欄文字被推擠）",
+            variable=self.tf_vars["no_table_indent"], bg=C["surface"], activebackground=C["surface"],
+            selectcolor=C["surface"], fg=C["ink"], font=F["small"], anchor="w",
+        ).pack(anchor="w")
+
+        tf_num = tk.Frame(b_tf, bg=C["surface"])
+        tf_num.pack(fill="x", pady=(2, 10))
+        tk.Checkbutton(
+            tf_num,
+            text="依 APA 格式於表／圖標題上方自動加上獨立編號列（表 *.* / 圖 *.*）",
+            variable=self.tf_vars["auto_caption_num"], bg=C["surface"], activebackground=C["surface"],
+            selectcolor=C["surface"], fg=C["ink"], font=F["small"], anchor="w",
+        ).pack(side="left")
+        tk.Label(tf_num, text="編號格式：", font=F["small"], fg=C["ink_soft"], bg=C["surface"]).pack(side="left", padx=(14, 4))
+        ttk.Combobox(
+            tf_num, textvariable=self.tf_vars["num_format"], values=list(CAPTION_NUM_FORMATS),
+            state="readonly", width=24, font=F["small"],
+        ).pack(side="left")
+
+        tf_grid = tk.Frame(b_tf, bg=C["surface"])
+        tf_grid.pack(fill="x")
+        for col_i, h in enumerate(["項目", "粗體", "斜體", "說明"]):
+            tk.Label(
+                tf_grid, text=h, font=F["small"], fg=C["ink_soft"], bg=C["inset"],
+                padx=8, pady=5, anchor="center" if col_i in (1, 2) else "w",
+            ).grid(row=0, column=col_i, sticky="ew", padx=1, pady=(0, 4))
+
+        tf_rows = [
+            ("表編號（表 *.*）", "tbl_label_bold", "tbl_label_italic", "置於表標題上一行（APA 7th 預設：粗體、非斜體）"),
+            ("表標題", "tbl_title_bold", "tbl_title_italic", "表格名稱說明（APA 7th 預設：非粗體、斜體）"),
+            ("圖編號（圖 *.*）", "fig_label_bold", "fig_label_italic", "置於圖標題上一行（APA 7th 預設：粗體、非斜體）"),
+            ("圖標題", "fig_title_bold", "fig_title_italic", "圖片名稱說明（APA 7th 預設：非粗體、斜體）"),
+        ]
+        for r_i, (label, b_key, i_key, desc) in enumerate(tf_rows, start=1):
+            tk.Label(tf_grid, text=label, font=F["small"], fg=C["ink"], bg=C["surface"],
+                     padx=6, anchor="w").grid(row=r_i, column=0, sticky="w", pady=3)
+            tk.Checkbutton(
+                tf_grid, variable=self.tf_vars[b_key], bg=C["surface"], activebackground=C["surface"],
+                selectcolor=C["surface"],
+            ).grid(row=r_i, column=1, padx=8, pady=3)
+            tk.Checkbutton(
+                tf_grid, variable=self.tf_vars[i_key], bg=C["surface"], activebackground=C["surface"],
+                selectcolor=C["surface"],
+            ).grid(row=r_i, column=2, padx=8, pady=3)
+            tk.Label(tf_grid, text=desc, font=F["small"], fg=C["ink_mute"], bg=C["surface"],
+                     padx=6, anchor="w").grid(row=r_i, column=3, sticky="w", pady=3)
+        tf_grid.columnconfigure(3, weight=1)
+
     def _build_files_card(self, parent):
         card, inner = self._card(parent, "STEP 01", "選擇 LaTeX 檔案")
         card.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
@@ -1420,8 +2407,10 @@ class ConverterApp:
         toolbar = tk.Frame(inner, bg=C["surface"])
         toolbar.pack(fill="x")
         self._button(toolbar, "＋ 選擇 .tex", self.select_files, primary=True).pack(side="left")
-        self._button(toolbar, "移除選取", self.remove_selected).pack(side="left", padx=(8, 0))
-        self._button(toolbar, "清空", self.clear_files).pack(side="left", padx=(8, 0))
+        self._button(toolbar, "↑ 上移", self.move_selected_up).pack(side="left", padx=(6, 0))
+        self._button(toolbar, "↓ 下移", self.move_selected_down).pack(side="left", padx=(4, 0))
+        self._button(toolbar, "移除", self.remove_selected).pack(side="left", padx=(6, 0))
+        self._button(toolbar, "清空", self.clear_files).pack(side="left", padx=(4, 0))
         tk.Label(toolbar, textvariable=self.count_text, font=F["small"], fg=C["ink_soft"],
                  bg=C["surface"]).pack(side="right")
 
@@ -1449,13 +2438,27 @@ class ConverterApp:
         self.tree.tag_configure("err", foreground=C["err"])
 
         self.drop_hint = tk.Label(
-            inner, text="提示：可直接將 .tex 拖曳到此視窗任何位置",
+            inner, text="提示：可直接拖曳 .tex 至視窗；使用「↑ 上移／↓ 下移」可手動調整合併順序",
             font=F["small"], fg=C["ink_mute"], bg=C["surface"])
         self.drop_hint.pack(anchor="w", pady=(10, 0))
 
     def _build_settings_card(self, parent):
-        card, inner = self._card(parent, "STEP 02", "輸出與文獻設定")
+        card, outer_body = self._card(parent, "STEP 02", "輸出與文獻設定")
         card.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 8))
+
+        # 內建可捲動區域，視窗縮小時不裁切底部選項
+        canvas = tk.Canvas(outer_body, bg=C["surface"], highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(outer_body, orient="vertical", command=canvas.yview,
+                           style="Vertical.TScrollbar")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y", padx=(4, 0))
+
+        inner = tk.Frame(canvas, bg=C["surface"])
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        self._bind_mousewheel(canvas, inner)
         inner.columnconfigure(0, weight=1)
 
         row = 0
@@ -1464,40 +2467,43 @@ class ConverterApp:
             hint="留空則輸出至原 .tex 所在資料夾")
         row = self._field(
             inner, row, "參考文獻檔 (.bib)", self.bib_text, self.select_bib, "指定",
-            hint="預設自動讀取 \\bibliography{…}；找不到時使用同資料夾的 references.bib",
-            extra=lambda p: self._link(p, "清除指定，改回自動偵測", self.clear_bib,
-                                       bg=C["surface"]))
+            hint="自動讀取 \\bibliography{…}；找不到時用同資料夾 references.bib",
+            extra=lambda p: self._link(p, "改回自動偵測", self.clear_bib, bg=C["surface"]))
         csl_hint = (
-            "留空預設使用內建 APA 第 7 版（csl/apa-7th.csl）。如需其他格式可至 Zotero 樣式庫下載 CSL"
+            "留空使用內建 APA 第 7 版（csl/apa-7th.csl）"
             if os.path.isfile(DEFAULT_CSL)
-            else "留空為 Pandoc 預設（Chicago 作者–年份）。需要 APA 等格式可至 Zotero 樣式庫下載 CSL"
+            else "留空為 Pandoc 預設（Chicago）；可下載 APA 等 CSL 樣式"
         )
         row = self._field(
             inner, row, "引用樣式 (.csl)", self.csl_path, self.select_csl, "選擇",
             hint=csl_hint,
-            extra=lambda p: self._link(p, "開啟 Zotero 樣式庫", lambda: webbrowser.open(CSL_URL),
+            extra=lambda p: self._link(p, "Zotero 樣式庫", lambda: webbrowser.open(CSL_URL),
                                        bg=C["surface"]))
         row = self._field(
             inner, row, "Word 樣式範本 (.docx)", self.template_path, self.select_template, "選擇",
             hint="選填：沿用範本的字型、標題與段落樣式")
 
-        tk.Checkbutton(
-            inner, text=f"參考文獻標題使用「{REF_TITLE_ZH}」（關閉則為 References）",
-            variable=self.ref_title_on, bg=C["surface"], activebackground=C["surface"],
-            selectcolor=C["surface"], fg=C["ink"], font=F["body"], anchor="w",
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        # 分隔線 + 功能開關區
+        tk.Frame(inner, bg=C["line"], height=1).grid(
+            row=row, column=0, columnspan=2, sticky="ew", pady=(10, 8))
         row += 1
-        tk.Checkbutton(
-            inner, text="中英文混排 APA 最佳化（中文用「、／等／無日期」，中文在前）",
-            variable=self.bilingual_apa_on, bg=C["surface"], activebackground=C["surface"],
-            selectcolor=C["surface"], fg=C["ink"], font=F["body"], anchor="w",
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        row += 1
-        tk.Checkbutton(
-            inner, text="Word 紅字標記文獻異常（無日期／缺欄位）並輸出檢核報表",
-            variable=self.audit_mark_on, bg=C["surface"], activebackground=C["surface"],
-            selectcolor=C["surface"], fg=C["ink"], font=F["body"], anchor="w",
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        checks = [
+            (f"參考文獻標題使用「{REF_TITLE_ZH}」（關閉則為 References）", self.ref_title_on),
+            ("中英文混排 APA 最佳化（中文用「、／等／無日期」，中文在前）", self.bilingual_apa_on),
+            ("Word 紅字標記文獻異常（無日期／缺欄位）並輸出檢核報表", self.audit_mark_on),
+            ("合併多個 .tex 為單一檔後再轉為 Word（依左側檔案順序）", self.merge_tex_on),
+        ]
+        for text, var in checks:
+            cb = tk.Checkbutton(
+                inner, text=text, variable=var,
+                bg=C["surface"], activebackground=C["surface"],
+                selectcolor=C["surface"], fg=C["ink"], font=F["small"],
+                anchor="w", justify="left",
+            )
+            cb.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+            cb.bind("<Configure>", lambda e, w=cb: w.config(wraplength=max(240, e.width - 28)))
+            row += 1
 
     def _build_action_bar(self, parent):
         bar = tk.Frame(parent, bg=C["canvas"])
@@ -1514,7 +2520,7 @@ class ConverterApp:
         self.lbl_progress = tk.Label(right, text="待命中", font=F["small"],
                                      fg=C["ink_soft"], bg=C["canvas"], anchor="w")
         self.lbl_progress.pack(fill="x", pady=(6, 0))
-        self._button(bar, "查看執行紀錄 →", lambda: self.notebook.select(2)).pack(side="right", padx=(14, 0))
+        self._button(bar, "查看執行紀錄 →", lambda: self.notebook.select(self.tab_log)).pack(side="right", padx=(14, 0))
 
     def _build_log_tab(self, parent):
         wrap = tk.Frame(parent, bg=C["canvas"])
@@ -1728,6 +2734,32 @@ class ConverterApp:
         if files:
             self.add_files(files)
 
+    def move_selected_up(self):
+        sel = list(self.tree.selection())
+        if not sel:
+            return
+        indices = sorted(self.files.index(iid) for iid in sel if iid in self.files)
+        if not indices or indices[0] == 0:
+            return
+        for idx in indices:
+            self.files[idx - 1], self.files[idx] = self.files[idx], self.files[idx - 1]
+            self.tree.move(self.files[idx - 1], "", idx - 1)
+        self.tree.selection_set(sel)
+        self.tree.see(sel[0])
+
+    def move_selected_down(self):
+        sel = list(self.tree.selection())
+        if not sel:
+            return
+        indices = sorted((self.files.index(iid) for iid in sel if iid in self.files), reverse=True)
+        if not indices or indices[0] >= len(self.files) - 1:
+            return
+        for idx in indices:
+            self.files[idx + 1], self.files[idx] = self.files[idx], self.files[idx + 1]
+            self.tree.move(self.files[idx + 1], "", idx + 1)
+        self.tree.selection_set(sel)
+        self.tree.see(sel[-1])
+
     def remove_selected(self):
         for iid in self.tree.selection():
             self.tree.delete(iid)
@@ -1794,9 +2826,12 @@ class ConverterApp:
 
         try:
             layout_cfg = self._collect_layout_settings()
+            fm_cfg = self._collect_front_matter_settings()
         except ValueError as e:
-            messagebox.showwarning("版面設定數值錯誤", str(e))
+            messagebox.showwarning("設定數值錯誤", str(e))
             return
+
+        self._save_all_settings(quiet=True)
 
         settings = {
             "output_dir": self.output_dir.get(),
@@ -1807,19 +2842,27 @@ class ConverterApp:
             "ref_title_effective": REF_TITLE_ZH if self.ref_title_on.get() else REF_TITLE_DEFAULT,
             "bilingual_apa": self.bilingual_apa_on.get(),
             "audit_mark": self.audit_mark_on.get(),
+            "merge_tex": self.merge_tex_on.get(),
             "layout": layout_cfg,
+            "front_matter": fm_cfg,
         }
         self.busy = True
         self.btn_convert.config(state="disabled", text="轉換進行中…")
         for iid in self.files:
             self._set_row_status(iid, "等待", "wait")
-        self.progress.config(maximum=len(self.files))
-        self._set_progress(0, f"0 / {len(self.files)}")
-        self.log("—— 開始批次轉換 ——", "info")
+        max_steps = 1 if settings["merge_tex"] else len(self.files)
+        self.progress.config(maximum=max_steps)
+        self._set_progress(0, f"0 / {max_steps}")
+        mode_txt = "合併轉檔" if settings["merge_tex"] else "批次轉換"
+        self.log(f"—— 開始{mode_txt}（共 {len(self.files)} 個 .tex）——", "info")
         threading.Thread(target=self._worker, args=(list(self.files), settings), daemon=True).start()
 
     def _worker(self, files, s):
+        if s.get("merge_tex"):
+            self._worker_merged(files, s)
+            return
         ok_n = warn_n = fail_n = 0
+        outputs = []
         total = len(files)
         for idx, tex in enumerate(files, 1):
             name = os.path.basename(tex)
@@ -1862,12 +2905,20 @@ class ConverterApp:
             missing_cites = extract_missing_citations(result.stderr)
 
             if result.returncode == 0 and os.path.isfile(docx):
+                outputs.append(docx)
                 if s.get("layout", {}).get("enabled"):
                     try:
                         apply_docx_layout(docx, s["layout"])
                         self.events.put(("log", f"[版面] {name}：已套用論文頁面邊界、字型與各階層段落格式。", "ok"))
                     except Exception as e:  # noqa: BLE001
                         self.events.put(("log", f"[版面警告] {name}：套用版面格式失敗：{e}", "warn"))
+                if s.get("front_matter"):
+                    try:
+                        added_fm = insert_front_matter_docx(docx, s["front_matter"], s.get("layout"))
+                        if added_fm:
+                            self.events.put(("log", f"[前置頁] {name}：已自動產生 {'、'.join(added_fm)}。", "ok"))
+                    except Exception as e:  # noqa: BLE001
+                        self.events.put(("log", f"[前置頁警告] {name}：產生封面／目錄失敗：{e}", "warn"))
                 if bibs:
                     if docx_has_bibliography(docx, s["ref_title_effective"]):
                         self.events.put(("log", f"[驗證] {name}：Word 內已含參考文獻清單。", "ok"))
@@ -1916,16 +2967,236 @@ class ConverterApp:
                 self.events.put(("status", tex, "失敗", "err"))
             self.events.put(("progress", idx, f"{idx} / {total}　成功 {ok_n}　失敗 {fail_n}"))
 
-        self.events.put(("done", ok_n, fail_n, warn_n))
+        self.events.put(("done", ok_n, fail_n, warn_n, outputs))
 
-    def _on_done(self, ok_n, fail_n, warn_n=0):
+    def _worker_merged(self, files, s):
+        """依清單順序合併所有 .tex 為單一 .tex 後再轉換為單一 .docx。"""
+        ok_n = warn_n = fail_n = 0
+        outputs = []
+        for tex in files:
+            self.events.put(("status", tex, "合併中", "run"))
+
+        first_tex = files[0]
+        first_dir = os.path.dirname(first_tex)
+        first_stem = os.path.splitext(os.path.basename(first_tex))[0]
+        target_dir = s["output_dir"] or first_dir
+        merged_tex = os.path.join(target_dir, f"{first_stem}_合併.tex")
+        docx = os.path.join(target_dir, f"{first_stem}_合併.docx")
+        name = os.path.basename(merged_tex)
+
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            order_desc = " → ".join(os.path.basename(p) for p in files)
+            self.events.put(("log", f"[合併順序] {order_desc}", "info"))
+            merge_tex_files(files, merged_tex)
+            self.events.put(("log", f"[合併完成] 已產生合併檔：{merged_tex}", "ok"))
+
+            if s["bib_manual"]:
+                bibs = list(s["bib_manual"])
+            else:
+                bibs = []
+                for p in files:
+                    for b in detect_bib_files(p):
+                        if b not in bibs:
+                            bibs.append(b)
+            if bibs:
+                self.events.put(("log", f"[{name}] 參考文獻檔：{', '.join(os.path.basename(b) for b in bibs)}", "info"))
+            elif has_citations(merged_tex):
+                self.events.put(("log", f"[{name}] 偵測到 \\cite 但找不到 .bib，文獻不會出現在 Word。請按「指定」選擇 .bib。", "warn"))
+
+            extra_dirs = [os.path.dirname(p) for p in files]
+            cmd = build_pandoc_command(
+                merged_tex, docx, bibs, s["csl"], s["template"], s["ref_title"],
+                s["bilingual_apa"], extra_resource_dirs=extra_dirs,
+            )
+            self.events.put(("log", f"正在轉換合併檔：{name} ...", "dim"))
+            result = subprocess.run(
+                cmd, cwd=first_dir, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW,
+            )
+        except FileNotFoundError:
+            self.events.put(("log", "[嚴重錯誤] 找不到 pandoc，已中止。", "err"))
+            for tex in files:
+                self.events.put(("status", tex, "失敗", "err"))
+            self.events.put(("done", 0, 1, 0))
+            return
+        except Exception as e:  # noqa: BLE001
+            self.events.put(("log", f"[例外錯誤] 合併轉檔失敗：{e}", "err"))
+            for tex in files:
+                self.events.put(("status", tex, "失敗", "err"))
+            self.events.put(("progress", 1, "1 / 1　成功 0　失敗 1"))
+            self.events.put(("done", 0, 1, 0))
+            return
+
+        for line in result.stderr.splitlines():
+            if line.strip():
+                tag = "warn" if "WARNING" in line else ("err" if "ERROR" in line else "dim")
+                self.events.put(("log", line, tag))
+
+        missing_cites = extract_missing_citations(result.stderr)
+
+        if result.returncode == 0 and os.path.isfile(docx):
+            outputs.append(docx)
+            if s.get("layout", {}).get("enabled"):
+                try:
+                    apply_docx_layout(docx, s["layout"])
+                    self.events.put(("log", f"[版面] {name}：已套用論文頁面邊界、字型與各階層段落格式。", "ok"))
+                except Exception as e:  # noqa: BLE001
+                    self.events.put(("log", f"[版面警告] {name}：套用版面格式失敗：{e}", "warn"))
+            if s.get("front_matter"):
+                try:
+                    added_fm = insert_front_matter_docx(docx, s["front_matter"], s.get("layout"))
+                    if added_fm:
+                        self.events.put(("log", f"[前置頁] {name}：已自動產生 {'、'.join(added_fm)}。", "ok"))
+                except Exception as e:  # noqa: BLE001
+                    self.events.put(("log", f"[前置頁警告] {name}：產生封面／目錄失敗：{e}", "warn"))
+            if bibs:
+                if docx_has_bibliography(docx, s["ref_title_effective"]):
+                    self.events.put(("log", f"[驗證] {name}：Word 內已含參考文獻清單。", "ok"))
+                else:
+                    self.events.put(("log", f"[提醒] {name}：未在 Word 找到參考文獻區段，請確認 \\cite 的 key 與 .bib 相符。", "warn"))
+
+            audit_res = audit_citations(merged_tex, bibs, missing_cites) if (bibs or missing_cites) else None
+            if audit_res and s.get("audit_mark", True):
+                if audit_res["issue_count"] > 0:
+                    try:
+                        marked_n = highlight_issues_in_docx(docx, audit_res, s.get("layout"))
+                        self.events.put((
+                            "log",
+                            f"[紅字標記] {name}：發現 {audit_res['issue_count']} 筆文獻異常，已於 Word 內標紅 {marked_n} 處。",
+                            "warn",
+                        ))
+                    except Exception as e:  # noqa: BLE001
+                        self.events.put(("log", f"[紅字標記失敗] {name}：{e}", "warn"))
+                try:
+                    rpt = write_audit_report(docx, merged_tex, bibs, audit_res)
+                    self.events.put(("log", f"[檢核報表] 已輸出：{os.path.basename(rpt)}", "info"))
+                except Exception as e:  # noqa: BLE001
+                    self.events.put(("log", f"[報表錯誤] {name}：{e}", "warn"))
+
+            if missing_cites:
+                self.events.put((
+                    "log",
+                    f"[缺漏文獻] {name}：有 {len(missing_cites)} 筆引用在 .bib 找不到：{', '.join(missing_cites)}",
+                    "warn",
+                ))
+                warn_n = 1
+                ok_n = 1
+                row_txt, row_tag = f"缺{len(missing_cites)}筆", "warn"
+            elif audit_res and audit_res["issue_count"] > 0:
+                self.events.put(("log", f"[成功·待檢視] 合併檔 → {docx}（有 {audit_res['issue_count']} 筆文獻欄位待補，請見檢核報表）", "warn"))
+                warn_n = 1
+                ok_n = 1
+                row_txt, row_tag = f"待補{audit_res['issue_count']}筆", "warn"
+            else:
+                self.events.put(("log", f"[成功] 合併檔 → {docx}", "ok"))
+                ok_n = 1
+                row_txt, row_tag = "已合併", "ok"
+            for tex in files:
+                self.events.put(("status", tex, row_txt, row_tag))
+        else:
+            self.events.put(("log", f"[失敗] {name}（返回碼 {result.returncode}）", "err"))
+            fail_n = 1
+            for tex in files:
+                self.events.put(("status", tex, "失敗", "err"))
+
+        self.events.put(("progress", 1, f"1 / 1　成功 {ok_n}　失敗 {fail_n}"))
+        self.events.put(("done", ok_n, fail_n, warn_n, outputs))
+
+    def _open_output_file(self, path):
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("找不到檔案", f"檔案不存在：{path}")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("開啟失敗", f"無法開啟檔案：{e}")
+
+    def _open_output_folder(self, path):
+        folder = os.path.dirname(path) if path and os.path.isfile(path) else path
+        if not folder or not os.path.isdir(folder):
+            messagebox.showwarning("找不到資料夾", f"資料夾不存在：{folder}")
+            return
+        try:
+            if os.name == "nt":
+                if path and os.path.isfile(path):
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+                else:
+                    os.startfile(folder)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("開啟失敗", f"無法開啟資料夾：{e}")
+
+    def _show_done_dialog(self, ok_n, fail_n, warn_n, outputs):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("轉換完成")
+        dlg.configure(bg=C["surface"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        wrap = tk.Frame(dlg, bg=C["surface"], padx=24, pady=20)
+        wrap.pack(fill="both", expand=True)
+
+        title_fg = C["ok"] if fail_n == 0 and warn_n == 0 else (C["warn"] if fail_n == 0 else C["err"])
+        tk.Label(wrap, text="轉換完成！", font=F["h1"], fg=title_fg, bg=C["surface"], anchor="w").pack(fill="x")
+
+        summary = f"成功：{ok_n} 筆　　失敗：{fail_n} 筆"
+        if warn_n:
+            summary += f"\n文獻提醒／待檢視：{warn_n} 筆（請見「執行紀錄」或檢核報表）"
+        tk.Label(wrap, text=summary, font=F["body"], fg=C["ink"], bg=C["surface"],
+                 justify="left", anchor="w").pack(fill="x", pady=(10, 6))
+
+        target_file = outputs[0] if outputs else ""
+        if outputs:
+            info_txt = (
+                f"輸出檔案：{os.path.basename(target_file)}"
+                if len(outputs) == 1
+                else f"已輸出 {len(outputs)} 個 Word 檔（首檔：{os.path.basename(target_file)}）"
+            )
+            tk.Label(wrap, text=info_txt, font=F["small"], fg=C["ink_soft"], bg=C["surface"],
+                     anchor="w", wraplength=440, justify="left").pack(fill="x", pady=(2, 14))
+        else:
+            tk.Frame(wrap, bg=C["surface"], height=10).pack()
+
+        btns = tk.Frame(wrap, bg=C["surface"])
+        btns.pack(fill="x")
+        if target_file:
+            lbl_file = "開啟輸出檔案" if len(outputs) == 1 else "開啟首個輸出檔"
+            self._button(
+                btns, lbl_file,
+                lambda: (self._open_output_file(target_file), dlg.destroy()),
+                primary=True,
+            ).pack(side="left")
+            self._button(
+                btns, "開啟輸出資料夾",
+                lambda: (self._open_output_folder(target_file), dlg.destroy()),
+            ).pack(side="left", padx=(8, 0))
+        self._button(btns, "確定", dlg.destroy, primary=(not target_file)).pack(side="right")
+
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.bind("<Return>", lambda e: dlg.destroy())
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _on_done(self, ok_n, fail_n, warn_n=0, outputs=()):
         self.busy = False
         self.btn_convert.config(state="normal", text="開始批次轉換為 Word (.docx)")
         self.log("—— 批次作業完成 ——", "info")
         self.log(f"成功：{ok_n} 筆（含缺漏文獻警告：{warn_n} 筆），失敗：{fail_n} 筆。",
                  "ok" if fail_n == 0 and warn_n == 0 else "warn")
-        extra = f"\n缺漏文獻警告：{warn_n} 筆（請見執行紀錄）" if warn_n else ""
-        messagebox.showinfo("完成", f"轉換完成！\n成功：{ok_n} 筆\n失敗：{fail_n} 筆{extra}")
+        self._show_done_dialog(ok_n, fail_n, warn_n, list(outputs or ()))
 
 
 def main():
